@@ -1,15 +1,5 @@
-#import "Window_Creation";
-#import "Basic";
-#import "Math";
-#import "System";
-#import "String";
-#import "Random";
-
-Simp  :: #import "Simp";
-Input :: #import "Input";
-
 #run {
-    #if OS == .WINDOWS {
+#if OS == .WINDOWS {
         WR :: #import "Windows_Resources";
         WR.disable_runtime_console();
     }
@@ -47,7 +37,7 @@ Textures :: struct {
 }
 
 main :: () {
-    #if OS == .WINDOWS {
+#if OS == .WINDOWS {
         Windows :: #import "Windows";
         Windows.SetProcessDPIAware();
         Windows.timeBeginPeriod(1);
@@ -74,34 +64,17 @@ main :: () {
 
             if it.type == {
                 case .KEYBOARD;
-                    if it.key_pressed && it.key_code == .ESCAPE {
-                        quit = true;
-                    }
-                    if it.key_pressed && it.key_code == .ARROW_UP && move_direction != .{0, 1} {
-                        move_direction = .{0, -1};
-                    }
-                    if it.key_pressed && it.key_code == .ARROW_DOWN && move_direction != .{0, -1} {
-                        move_direction = .{0, 1};
-                    }
-                    if it.key_pressed && it.key_code == .ARROW_LEFT && move_direction != .{1, 0} {
-                        move_direction = .{-1, 0};
-                    }
-                    if it.key_pressed && it.key_code == .ARROW_RIGHT && move_direction != .{-1, 0} {
-                        move_direction = .{1, 0};
-                    }
-                    if it.key_pressed && it.key_code == .ENTER && game_over {
-                        init_game();
-                    }
-                    if it.key_pressed && it.key_code == .F1 {
-                        pause = !pause;
-                    }
+                if it.key_pressed && it.key_code == .ESCAPE                                     quit = true;
+                if it.key_pressed && it.key_code == .ARROW_UP && move_direction != .{0, 1}      move_direction = .{0, -1};
+                if it.key_pressed && it.key_code == .ARROW_DOWN && move_direction != .{0, -1}   move_direction = .{0, 1};
+                if it.key_pressed && it.key_code == .ARROW_LEFT && move_direction != .{1, 0}    move_direction = .{-1, 0};
+                if it.key_pressed && it.key_code == .ARROW_RIGHT && move_direction != .{-1, 0}  move_direction = .{1, 0};
+                if it.key_pressed && it.key_code == .ENTER && game_over                         init_game();
+                if it.key_pressed && it.key_code == .F1                                         pause = !pause;
             }
         }
-
-        if !pause {
-            draw_one_frame(*textures);
-        }
-        sleep_milliseconds(100);
+        if !pause  draw_one_frame(*textures);
+        sleep_milliseconds(80);
         reset_temporary_storage();
     }
 }
@@ -214,17 +187,17 @@ wrap_direction :: (from: Vector2, to: Vector2) -> Vector2 {
 draw_food :: (texture: *Texture) {
     Simp.set_shader_for_images(texture);
     Simp.immediate_quad(
-        .{food_pos.x*CELL_SIZE, food_pos.y*CELL_SIZE},
-        .{food_pos.x*CELL_SIZE + CELL_SIZE, food_pos.y*CELL_SIZE},
-        .{food_pos.x*CELL_SIZE + CELL_SIZE, food_pos.y*CELL_SIZE + CELL_SIZE},
-        .{food_pos.x*CELL_SIZE, food_pos.y*CELL_SIZE + CELL_SIZE},
-        .{.1, .90, .90, 1},
-    );
+                        .{food_pos.x*CELL_SIZE, food_pos.y*CELL_SIZE},
+                        .{food_pos.x*CELL_SIZE + CELL_SIZE, food_pos.y*CELL_SIZE},
+                        .{food_pos.x*CELL_SIZE + CELL_SIZE, food_pos.y*CELL_SIZE + CELL_SIZE},
+                        .{food_pos.x*CELL_SIZE, food_pos.y*CELL_SIZE + CELL_SIZE},
+                        .{.1, .90, .90, 1},
+                        );
 }
 
 get_new_food_pos :: () {
     food_pos = .{xx (cast(u32) (random_get_within_range(0.0, cast(float) GRID_WIDTH-1))),
-                 xx (cast(u32) (random_get_within_range(0.0, cast(float) GRID_WIDTH-1)))};
+        xx (cast(u32) (random_get_within_range(0.0, cast(float) GRID_WIDTH-1)))};
     for 1..snake_lenght {
         if food_pos == snake[it] get_new_food_pos();
     }
@@ -276,3 +249,14 @@ make_texture :: (name: string) -> Texture, bool {
 
     return result, success;
 }
+
+
+#import "Window_Creation";
+#import "Basic";
+#import "Math";
+#import "System";
+#import "String";
+#import "Random";
+
+Simp  :: #import "Simp";
+Input :: #import "Input";

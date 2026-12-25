@@ -9,23 +9,22 @@ my_window: Window_Type;
 my_font: *Simp.Dynamic_Font;
 working_directory_set := false;
 
-WINDOW_SIZE      :: 1000;
 GRID_WIDTH       :: 20;
 CELL_SIZE        :: 32;
-MAX_SNAKE_LENGHT :: GRID_WIDTH * GRID_WIDTH;
+MAX_SNAKE_LENGTH :: GRID_WIDTH * GRID_WIDTH;
 CANVAS_SIZE      :: GRID_WIDTH * CELL_SIZE;
-window_width, window_height: s32;
 
-snake: [MAX_SNAKE_LENGHT]Vector2;
-snake_lenght: int;
+snake: [MAX_SNAKE_LENGTH]Vector2;
+snake_count: int; // Number of segments, including head and tail.
 snake_head_pos: Vector2;
 food_pos: Vector2;
-food_state: bool;
-move_direction: Vector2;
+move_direction: Vector2; // Direction of the last move made.
+next_direction: Vector2; // Direction requested by the player, applied on the next tick.
 game_over: bool;
+game_won: bool;
 pause: bool;
-tick_rate: float64  = 0.15;
-tick_timer: float64 = 0.15;
+TICK_RATE : float64 : 0.09; // Seconds between moves.
+tick_timer: float64 = TICK_RATE;
 data_folder: string;
 Texture :: Simp.Texture;
 
@@ -44,7 +43,6 @@ main :: () {
     }
 
     my_window = create_window(CANVAS_SIZE, CANVAS_SIZE, "Snake");
-    window_width, window_height = Simp.get_render_dimensions(my_window);
     Simp.set_render_target(my_window, .LEFT_HANDED);
 
     data_folder = join(path_strip_filename(get_path_of_running_executable()), "textures");
@@ -53,80 +51,101 @@ main :: () {
     textures: Textures;
     init_textures(*textures);
     my_init_fonts();
-    get_new_food_pos();
+    random_seed(current_time_consensus().low);
     init_game();
 
+    last_time := seconds_since_init();
     quit := false;
     while !quit {
         Input.update_window_events();
+        for Input.get_window_resizes() {
+            if it.window == my_window  Simp.update_window(my_window);
+        }
+
         for Input.events_this_frame {
             if it.type == .QUIT then quit = true;
 
             if it.type == {
                 case .KEYBOARD;
                 if it.key_pressed && it.key_code == .ESCAPE                                     quit = true;
-                if it.key_pressed && it.key_code == .ARROW_UP && move_direction != .{0, 1}      move_direction = .{0, -1};
-                if it.key_pressed && it.key_code == .ARROW_DOWN && move_direction != .{0, -1}   move_direction = .{0, 1};
-                if it.key_pressed && it.key_code == .ARROW_LEFT && move_direction != .{1, 0}    move_direction = .{-1, 0};
-                if it.key_pressed && it.key_code == .ARROW_RIGHT && move_direction != .{-1, 0}  move_direction = .{1, 0};
+                if it.key_pressed && it.key_code == .ARROW_UP && move_direction != .{0, 1}      next_direction = .{0, -1};
+                if it.key_pressed && it.key_code == .ARROW_DOWN && move_direction != .{0, -1}   next_direction = .{0, 1};
+                if it.key_pressed && it.key_code == .ARROW_LEFT && move_direction != .{1, 0}    next_direction = .{-1, 0};
+                if it.key_pressed && it.key_code == .ARROW_RIGHT && move_direction != .{-1, 0}  next_direction = .{1, 0};
                 if it.key_pressed && it.key_code == .ENTER && game_over                         init_game();
                 if it.key_pressed && it.key_code == .F1                                         pause = !pause;
             }
         }
-        if !pause  draw_one_frame(*textures);
-        sleep_milliseconds(80);
+
+        now := seconds_since_init();
+        dt  := now - last_time;
+        last_time = now;
+
+        if !pause && !game_over  update_game(dt);
+        draw_game(*textures);
+        sleep_milliseconds(5);
         reset_temporary_storage();
     }
 }
 
-draw_one_frame :: (textures: *Textures) {
-    Simp.clear_render_target(.15, .08, .08, 1);
-    Simp.set_shader_for_color();
-    time := seconds_since_init();
+update_game :: (dt: float64) {
+    // Clamp dt so a long stall doesn't cause a burst of moves afterwards.
+    tick_timer -= min(dt, TICK_RATE);
+    if tick_timer > 0  return;
+    tick_timer += TICK_RATE;
 
-    {
-        if !game_over {
-            tick_timer -= time;
-            if tick_timer < 0 {
-                next_part_pos := snake[0];
-                snake[0] = snake[0] + move_direction;
-                head_pos := snake[0];
+    move_snake();
+}
 
-                wrap :: x => xx (x + GRID_WIDTH) % GRID_WIDTH;
+move_snake :: () {
+    wrap :: x => xx (x + GRID_WIDTH) % GRID_WIDTH;
 
-                for 0..snake_lenght {
-                    snake[it].x = xx wrap(snake[it].x);
-                    snake[it].y = xx wrap(snake[it].y);
-                }
+    move_direction = next_direction;
 
-                for 1..snake_lenght {
-                    cur_pos := snake[it];
-                    snake[it] = next_part_pos;
-                    next_part_pos = cur_pos;
-                }
+    next_part_pos := snake[0];
+    snake[0] += move_direction;
+    snake[0].x = xx wrap(snake[0].x);
+    snake[0].y = xx wrap(snake[0].y);
+    head_pos := snake[0];
 
-                if head_pos == food_pos {
-                    snake_lenght += 1;
-                    snake[snake_lenght] = next_part_pos;
-                    get_new_food_pos();
-                }
-
-                for 1..snake_lenght-1 {
-                    if snake[it] == head_pos then game_over = true;
-                }
-
-                tick_timer = tick_rate + tick_timer;
-                draw_snake(*textures.head_map, *textures.body_map, *textures.tail_map, move_direction);
-                draw_food(*textures.food_map);
-            }
-        } else game_over_text();
+    for 1..snake_count-1 {
+        cur_pos := snake[it];
+        snake[it] = next_part_pos;
+        next_part_pos = cur_pos;
     }
+
+    for 1..snake_count-1 {
+        if snake[it] == head_pos {
+            game_over = true;
+            return;
+        }
+    }
+
+    if head_pos == food_pos {
+        snake[snake_count] = next_part_pos;
+        snake_count += 1;
+
+        if snake_count == MAX_SNAKE_LENGTH {
+            game_won  = true;
+            game_over = true;
+        } else {
+            get_new_food_pos();
+        }
+    }
+}
+
+draw_game :: (textures: *Textures) {
+    Simp.clear_render_target(.15, .08, .08, 1);
+
+    draw_snake(*textures.head_map, *textures.body_map, *textures.tail_map, move_direction);
+    if !game_won   draw_food(*textures.food_map);
+    if game_over   game_over_text();
+
     Simp.swap_buffers(my_window, vsync=true);
 }
 
 draw_snake :: (head: *Texture, body: *Texture, tail: *Texture, move_direction: Vector2) {
-    radians := (PI / 180.0);
-    for 0..snake_lenght {
+    for 0..snake_count-1 {
         center := Vector2.{
             snake[it].x * CELL_SIZE + CELL_SIZE / 2,
             snake[it].y * CELL_SIZE + CELL_SIZE / 2
@@ -145,22 +164,9 @@ draw_snake :: (head: *Texture, body: *Texture, tail: *Texture, move_direction: V
         rp2 := rotate(p2, rot) + center;
         rp3 := rotate(p3, rot) + center;
 
-        uv0 := Vector2.{0, 0};
-        uv1 := Vector2.{1, 0};
-        uv2 := Vector2.{1, 1};
-        uv3 := Vector2.{0, 1};
-
-        if rot == 90 * radians {
-            uv0, uv1, uv2, uv3 = uv1, uv2, uv3, uv0;
-        } else if rot == 180 * radians {
-            uv0, uv1, uv2, uv3 = uv2, uv3, uv0, uv1;
-        } else if rot == 270 * radians {
-            uv0, uv1, uv2, uv3 = uv3, uv0, uv1, uv2;
-        }
-
         if it == 0 {
             Simp.set_shader_for_images(head);
-        } else if it == snake_lenght {
+        } else if it == snake_count-1 {
             Simp.set_shader_for_images(tail);
         } else {
             Simp.set_shader_for_images(body);
@@ -195,20 +201,26 @@ draw_food :: (texture: *Texture) {
                         );
 }
 
+// Expects at least one free cell on the board.
 get_new_food_pos :: () {
-    food_pos = .{xx (cast(u32) (random_get_within_range(0.0, cast(float) GRID_WIDTH-1))),
-        xx (cast(u32) (random_get_within_range(0.0, cast(float) GRID_WIDTH-1)))};
-    for 1..snake_lenght {
-        if food_pos == snake[it] get_new_food_pos();
+    while true {
+        food_pos.x = xx (random_get() % GRID_WIDTH);
+        food_pos.y = xx (random_get() % GRID_WIDTH);
+
+        on_snake := false;
+        for 0..snake_count-1 {
+            if snake[it] == food_pos  on_snake = true;
+        }
+        if !on_snake  return;
     }
 }
 
 game_over_text :: () {
-    text_place := window_width/4;
-    text_place_lower := window_width/2;
+    text_place := CANVAS_SIZE/4;
+    text_place_lower := CANVAS_SIZE/2;
 
-    Simp.draw_text(my_font, text_place, text_place, "Game Over!");
-    Simp.draw_text(my_font, text_place, text_place_lower, "Press [ENTER] to star again!");
+    Simp.draw_text(my_font, text_place, text_place, ifx game_won then "You won!" else "Game Over!");
+    Simp.draw_text(my_font, text_place, text_place_lower, "Press [ENTER] to start again!");
 }
 
 my_init_fonts :: () {
@@ -217,7 +229,7 @@ my_init_fonts :: () {
         set_working_directory(path);
         working_directory_set = true;
     }
-    pixel_height := window_height / 24;
+    pixel_height := CANVAS_SIZE / 24;
     my_font = Simp.get_font_at_size("font", "font.ttf", pixel_height);
     assert(my_font != null);
 }
@@ -227,11 +239,14 @@ init_game :: () {
     snake[0] = snake_head_pos;
     snake[1] = snake_head_pos - .{0, 1};
     snake[2] = snake_head_pos - .{0, 2};
-    snake_lenght = 2;
+    snake_count = 3;
     move_direction = .{0, 1};
+    next_direction = move_direction;
+    tick_timer = TICK_RATE;
     pause = false;
     game_over = false;
-    food_state = false;
+    game_won = false;
+    get_new_food_pos();
 }
 
 init_textures :: (textures: *Textures) {
@@ -241,13 +256,16 @@ init_textures :: (textures: *Textures) {
     textures.food_map = make_texture(tprint("food.png"));
 }
 
-make_texture :: (name: string) -> Texture, bool {
+make_texture :: (name: string) -> Texture {
     filename := tprint("%/%", data_folder, name);
 
     result: Texture;
     success := Simp.texture_load_from_file(*result, filename);
 
-    return result, success;
+    if !success  log_error("Unable to load texture '%'.\n", filename);
+    assert(success);
+
+    return result;
 }
 
 

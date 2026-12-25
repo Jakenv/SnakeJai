@@ -6,13 +6,16 @@
 }
 
 my_window: Window_Type;
-my_font: *Simp.Dynamic_Font;
 working_directory_set := false;
 
 GRID_WIDTH       :: 20;
-CELL_SIZE        :: 32;
 MAX_SNAKE_LENGTH :: GRID_WIDTH * GRID_WIDTH;
-CANVAS_SIZE      :: GRID_WIDTH * CELL_SIZE;
+CANVAS_SIZE      :: GRID_WIDTH * 32; // Initial window size.
+
+// Board layout in pixels, recomputed by update_layout() when the window is resized.
+cell_size:    float;
+board_size:   float;
+board_origin: Vector2;
 
 snake: [MAX_SNAKE_LENGTH]Vector2;
 snake_count: int; // Number of segments, including head and tail.
@@ -44,6 +47,7 @@ main :: () {
 
     my_window = create_window(CANVAS_SIZE, CANVAS_SIZE, "Snake");
     Simp.set_render_target(my_window, .LEFT_HANDED);
+    update_layout();
 
     data_folder = join(path_strip_filename(get_path_of_running_executable()), "textures");
     print("data_folder is '%'\n", data_folder);
@@ -59,7 +63,10 @@ main :: () {
     while !quit {
         Input.update_window_events();
         for Input.get_window_resizes() {
-            if it.window == my_window  Simp.update_window(my_window);
+            if it.window == my_window {
+                Simp.update_window(my_window);
+                update_layout();
+            }
         }
 
         for Input.events_this_frame {
@@ -86,6 +93,19 @@ main :: () {
         sleep_milliseconds(5);
         reset_temporary_storage();
     }
+}
+
+// Fit the largest possible square board into the window and center it.
+update_layout :: () {
+    width, height := Simp.get_render_dimensions(my_window);
+
+    // Whole-pixel cells, so there are no seams between segments.
+    cell_pixels := max(min(width, height) / GRID_WIDTH, 1);
+    board_pixels := cell_pixels * GRID_WIDTH;
+
+    cell_size    = xx cell_pixels;
+    board_size   = xx board_pixels;
+    board_origin = .{xx ((width - board_pixels) / 2), xx ((height - board_pixels) / 2)};
 }
 
 update_game :: (dt: float64) {
@@ -135,7 +155,10 @@ move_snake :: () {
 }
 
 draw_game :: (textures: *Textures) {
-    Simp.clear_render_target(.15, .08, .08, 1);
+    // Darker margins, so the board edges are visible when the window isn't square.
+    Simp.clear_render_target(.08, .04, .04, 1);
+    Simp.set_shader_for_color();
+    Simp.immediate_quad(board_origin.x, board_origin.y, board_origin.x + board_size, board_origin.y + board_size, .{.15, .08, .08, 1});
 
     draw_snake(*textures.head_map, *textures.body_map, *textures.tail_map, move_direction);
     if !game_won   draw_food(*textures.food_map);
@@ -146,18 +169,16 @@ draw_game :: (textures: *Textures) {
 
 draw_snake :: (head: *Texture, body: *Texture, tail: *Texture, move_direction: Vector2) {
     for 0..snake_count-1 {
-        center := Vector2.{
-            snake[it].x * CELL_SIZE + CELL_SIZE / 2,
-            snake[it].y * CELL_SIZE + CELL_SIZE / 2
-        };
+        half   := cell_size / 2;
+        center := board_origin + snake[it] * cell_size + Vector2.{half, half};
 
         dir := ifx it == 0 then move_direction else wrap_direction(snake[it], snake[it-1]);
         rot := atan2( xx dir.y, xx dir.x);
 
-        p0 := Vector2.{-CELL_SIZE / 2, -CELL_SIZE / 2};
-        p1 := Vector2.{CELL_SIZE / 2, -CELL_SIZE / 2};
-        p2 := Vector2.{CELL_SIZE / 2, CELL_SIZE / 2};
-        p3 := Vector2.{-CELL_SIZE / 2, CELL_SIZE / 2};
+        p0 := Vector2.{-half, -half};
+        p1 := Vector2.{half, -half};
+        p2 := Vector2.{half, half};
+        p3 := Vector2.{-half, half};
 
         rp0 := rotate(p0, rot) + center;
         rp1 := rotate(p1, rot) + center;
@@ -192,13 +213,8 @@ wrap_direction :: (from: Vector2, to: Vector2) -> Vector2 {
 
 draw_food :: (texture: *Texture) {
     Simp.set_shader_for_images(texture);
-    Simp.immediate_quad(
-                        .{food_pos.x*CELL_SIZE, food_pos.y*CELL_SIZE},
-                        .{food_pos.x*CELL_SIZE + CELL_SIZE, food_pos.y*CELL_SIZE},
-                        .{food_pos.x*CELL_SIZE + CELL_SIZE, food_pos.y*CELL_SIZE + CELL_SIZE},
-                        .{food_pos.x*CELL_SIZE, food_pos.y*CELL_SIZE + CELL_SIZE},
-                        .{.1, .90, .90, 1},
-                        );
+    p := board_origin + food_pos * cell_size;
+    Simp.immediate_quad(p.x, p.y, p.x + cell_size, p.y + cell_size, .{.1, .90, .90, 1});
 }
 
 // Expects at least one free cell on the board.
@@ -216,11 +232,22 @@ get_new_food_pos :: () {
 }
 
 game_over_text :: () {
-    text_place := CANVAS_SIZE/4;
-    text_place_lower := CANVAS_SIZE/2;
+    // Simp caches fonts by size, so this only loads when the size changes.
+    font := get_font();
 
-    Simp.draw_text(my_font, text_place, text_place, ifx game_won then "You won!" else "Game Over!");
-    Simp.draw_text(my_font, text_place, text_place_lower, "Press [ENTER] to start again!");
+    x       := cast(int) (board_origin.x + board_size / 4);
+    y       := cast(int) (board_origin.y + board_size / 4);
+    y_lower := cast(int) (board_origin.y + board_size / 2);
+
+    Simp.draw_text(font, x, y, ifx game_won then "You won!" else "Game Over!");
+    Simp.draw_text(font, x, y_lower, "Press [ENTER] to start again!");
+}
+
+get_font :: () -> *Simp.Dynamic_Font {
+    pixel_height := max(cast(int) board_size / 24, 1);
+    font := Simp.get_font_at_size("font", "font.ttf", pixel_height);
+    assert(font != null);
+    return font;
 }
 
 my_init_fonts :: () {
@@ -229,9 +256,7 @@ my_init_fonts :: () {
         set_working_directory(path);
         working_directory_set = true;
     }
-    pixel_height := CANVAS_SIZE / 24;
-    my_font = Simp.get_font_at_size("font", "font.ttf", pixel_height);
-    assert(my_font != null);
+    get_font(); // Load it now, so a missing font fails at startup.
 }
 
 init_game :: () {

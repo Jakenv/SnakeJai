@@ -14,11 +14,18 @@ TICK_RATE     : float64 : 0.09;  // Seconds between moves at the start of a game
 TICK_SPEEDUP  : float64 : 0.001; // How much faster each food makes the snake.
 MIN_TICK_RATE : float64 : 0.05;
 
+BOSS_INTERVAL :: 10;
+BOSS_HP :: 3;
+BEAM_TICKS :: 3;
+CORE_COLOR :: Vector4.{1, .83, .2, 1};
+
 MAX_HP            :: 3;
 INVULNERABLE_TIME :: 1.0; // Seconds without damage after a hit.
 
 BOOST_PICKUPS :: 4;   // Every this many foods...
-BOOST_TIME    :: 4.0; // ...the snake is faster for this many seconds.
+BUFF_TIME     :: 4.0; // All buffs last this many seconds.
+Buff :: enum { NONE; SPEED; SLOW_TIME; NO_OBSTACLES; }
+SLOW_FACTOR :: 0.6; // Movement speed during slow time.
 BOOST_FACTOR  :: 0.6; // Length of a move while boosted, compared to normal.
 
 START_OBSTACLES :: 3; // One more is added for every 2 points.
@@ -73,9 +80,15 @@ food_pos: Vector2;
 tick_timer: float64;        // Time left until the next move.
 tick_duration: float64;     // Total length of the current move.
 
+boss_hp: int; // Zero outside a fight.
+beam_vertical: bool;
+beam_lane: float;
+beam_ticks: int; // Counts down through the warning, then the live beam.
+
 hp: int;
 invulnerable_timer: float;
-boost_timer: float;
+buff: Buff;
+buff_timer: float;
 obstacles: [MAX_OBSTACLES] Vector2;
 obstacle_count: int;
 
@@ -190,9 +203,11 @@ main :: () {
                         case; // Start, Restart and Play Again.
                             state = .PLAYING;
                             score = 0;
+                            boss_hp = 0;
                             hp = MAX_HP;
                             invulnerable_timer = 0;
-                            boost_timer = 0;
+                            buff = .NONE;
+                            buff_timer = 0;
                             shake = 0;
                             move_direction = .{0, 1};
                             next_direction = move_direction;
@@ -216,16 +231,25 @@ main :: () {
 
         if state != .PAUSED  shake = max(shake - cast(float) dt * SHAKE_DECAY, 0);
         if state == .PLAYING {
-            tick_timer        -= dt;
+            // Slow only the movement clock, so the buff still lasts four real seconds.
+            tick_timer -= dt;
+            if buff == .SLOW_TIME  tick_timer += min(dt, cast(float64) buff_timer) * (1 - SLOW_FACTOR);
             invulnerable_timer = max(invulnerable_timer - cast(float) dt, 0);
-            if boost_timer > 0 && boost_timer <= dt  log("boost: ended");
-            boost_timer        = max(boost_timer - cast(float) dt, 0);
+            if buff != .NONE {
+                buff_timer = max(buff_timer - cast(float) dt, 0);
+                if buff_timer == 0 {
+                    log("buff: % ended", buff);
+                    restore_obstacles := buff == .NO_OBSTACLES;
+                    buff = .NONE;
+                    if restore_obstacles  place_food_and_obstacles(keep_food = true);
+                }
+            }
         }
 
         while state == .PLAYING && tick_timer <= 0 {
             // Leftover time carries over to the next move, so the average speed is exact.
             tick_duration = max(TICK_RATE - score * TICK_SPEEDUP, MIN_TICK_RATE);
-            if boost_timer > 0  tick_duration *= BOOST_FACTOR;
+            if buff == .SPEED  tick_duration *= BOOST_FACTOR;
             tick_timer   += tick_duration;
 
             // Move every segment to where the one in front of it was, then move the head, wrapping around the edges.
@@ -250,12 +274,27 @@ main :: () {
             // Hitting something costs HP, but the snake goes through it. Obstacles break.
             // While boosted, smashing an obstacle gives HP back instead.
             hit := false;
+            if boss_hp > 0 {
+                // A shot stays locked on one lane. Scale the warning to roughly 0.7 seconds or more at the current speed.
+                if beam_ticks <= BEAM_TICKS {
+                    lane := ifx beam_vertical then snake[0].x else snake[0].y;
+                    hit = lane == beam_lane;
+                    if hit  log("boss: beam hit the head");
+                }
+                beam_ticks -= 1;
+                if beam_ticks == BEAM_TICKS  shake = max(shake, .35);
+                if beam_ticks == 0 {
+                    beam_vertical = !beam_vertical;
+                    beam_lane = ifx beam_vertical then snake[0].x else snake[0].y;
+                    beam_ticks = BEAM_TICKS + max(14 - 2 * (BOSS_HP - boss_hp), cast(int) ceil(.7 / tick_duration));
+                }
+            }
             for 1..snake_count-1  if snake[it] == snake[0]  hit = true;
             for i: 0..obstacle_count-1 {
                 if obstacles[i] != snake[0]  continue;
                 obstacle_count -= 1;
                 obstacles[i] = obstacles[obstacle_count];
-                if boost_timer > 0 {
+                if buff == .SPEED {
                     hp = min(hp + 1, MAX_HP);
                     log("hp: %/%, smashed an obstacle while boosted", hp, MAX_HP);
                     shake = max(shake, .7);
@@ -281,10 +320,20 @@ main :: () {
                 shake = max(shake, .4);
                 log("pickup: food at %, %, score %, length %", food_pos.x, food_pos.y, score, snake_count);
 
+                // Every fourth pickup guarantees speed. Other pickups can grant a random buff.
+                old_buff := buff;
                 if score % BOOST_PICKUPS == 0 {
-                    boost_timer = BOOST_TIME;
-                    log("boost: started for % seconds", BOOST_TIME);
+                    buff = .SPEED;
                     shake = max(shake, .7);
+                } else if buff == .NONE {
+                    if random_get() % 6 == {
+                        case 0; buff = .SLOW_TIME;
+                        case 1; buff = .NO_OBSTACLES;
+                    }
+                }
+                if buff != old_buff || score % BOOST_PICKUPS == 0 {
+                    buff_timer = BUFF_TIME;
+                    log("buff: % -> % for % seconds", old_buff, buff, BUFF_TIME);
                 }
 
                 if score > high_score {
@@ -292,6 +341,24 @@ main :: () {
                     success := write_entire_file(HIGH_SCORE_FILE, tprint("%", high_score));
                     if success  log("high score: saved %", high_score);
                     else        log_error("Unable to save the high score.");
+                }
+
+                if boss_hp > 0 {
+                    boss_hp -= 1;
+                    shake = max(shake, .75);
+                    log("boss: core eaten, % hp left", boss_hp);
+                    if boss_hp == 0 {
+                        hp = min(MAX_HP, hp + 1);
+                        invulnerable_timer = INVULNERABLE_TIME;
+                        log("boss: defeated, hp %/%", hp, MAX_HP);
+                    }
+                } else if score % BOSS_INTERVAL == 0 && snake_count + BOSS_HP <= MAX_SNAKE_LENGTH {
+                    boss_hp = BOSS_HP;
+                    beam_vertical = move_direction.y != 0;
+                    beam_lane = ifx beam_vertical then snake[0].x else snake[0].y;
+                    beam_ticks = BEAM_TICKS + 24;
+                    shake = .8;
+                    log("boss: Viper arrived at score %", score);
                 }
 
                 if snake_count == MAX_SNAKE_LENGTH { state = .WON; menu_selected = 0; }
@@ -332,12 +399,46 @@ main :: () {
             if state == .WON  progress = 1;
 
             snake_color := SNAKE_COLOR;
-            if boost_timer > 0         snake_color = BOOST_COLOR;
+            if buff == .SPEED         snake_color = BOOST_COLOR;
             if invulnerable_timer > 0  snake_color = HURT_COLOR;
 
             for 0..obstacle_count-1 {
                 draw_sprite(null, obstacles[it], .{1, 0}, color = .{.45, .20, .15, 1});
                 draw_sprite(null, obstacles[it], .{1, 0}, .3, .7, .{.75, .40, .20, 1});
+            }
+
+            if boss_hp > 0 {
+                // Viper fires from the left or top edge. Amber dashes warn, solid red deals damage.
+                axis := ifx beam_vertical then Vector2.{0, 1} else Vector2.{1, 0};
+                across := Vector2.{axis.y, axis.x};
+                muzzle := across * beam_lane;
+                live := beam_ticks <= BEAM_TICKS;
+                for 0..GRID_WIDTH-1 {
+                    cell := muzzle + axis * cast(float) it;
+                    if live {
+                        draw_sprite(null, cell, axis, color = .{.8, .06, .12, 1});
+                        draw_sprite(null, cell, across, .41, .59, .{1, .8, .65, 1});
+                    } else {
+                        draw_sprite(null, cell, axis, color = .{.32, .14, .08, 1});
+                        draw_sprite(null, cell, across, .45, .55, CORE_COLOR);
+                        draw_sprite(null, cell, axis, .8, 1, .{.32, .14, .08, 1});
+                    }
+                }
+                // Red mask with paired eyes and fangs, facing along the beam.
+                origin := muzzle + Vector2.{.5, .5};
+                for side: float.[-1, 1] {
+                    for part: 0..2 {
+                        offset := ifx part == 0 then .22 else .29;
+                        center := origin + across * (offset * side);
+                        along := axis * .47;
+                        wide := across * .24;
+                        color := Vector4.{.84, .09, .18, 1};
+                        if part == 1 { center -= axis * .1; along = axis * .1; wide = across * .09; color = CORE_COLOR; }
+                        if part == 2 { center += axis * .48; along = axis * .18; wide = across * .065; color = TEXT_COLOR; }
+                        Simp.immediate_quad(to_screen(center - along - wide), to_screen(center + along - wide),
+                                            to_screen(center + along + wide), to_screen(center - along + wide), color);
+                    }
+                }
             }
 
             // The head slides out of snake[1] into snake[0], and the tail slides into its last cell.
@@ -362,11 +463,24 @@ main :: () {
             }
 
             draw_sprite(*head_texture, snake[0], move_direction, progress - 1, progress, snake_color);
-            if state != .WON  draw_sprite(*food_texture, food_pos, .{1, 0}, color = FOOD_COLOR);
+            if boss_hp > 0 {
+                center := food_pos + Vector2.{.5, .5};
+                Simp.set_shader_for_color();
+                for 0..2 {
+                    radius := ifx it == 0 then .69 else ifx it == 1 then .49 else .23;
+                    dx := Vector2.{radius, 0};
+                    dy := Vector2.{0, radius};
+                    color := ifx it == 1 then Vector4.{.43, .14, .03, 1} else CORE_COLOR;
+                    Simp.immediate_quad(to_screen(center - dy), to_screen(center + dx), to_screen(center + dy), to_screen(center - dx), color);
+                }
+            } else if state != .WON  draw_sprite(*food_texture, food_pos, .{1, 0}, color = FOOD_COLOR);
         }
 
         // Score strip
         strip_y := board_origin.y - cell_size * SCORE_ROWS / 2;
+        show_buff := buff != .NONE && (state == .PLAYING || state == .PAUSED);
+        show_boss := boss_hp > 0 && state != .MENU;
+        if show_buff || show_boss  strip_y -= cell_size * .4;
         draw_text(tprint("Score: %", score),     board_origin.x + cell_size / 2, strip_y, 0, TEXT_SIZE, TEXT_COLOR);
         draw_text(tprint("Best: %", high_score), board_end.x - cell_size / 2,    strip_y, 1, TEXT_SIZE, DIM_TEXT_COLOR);
 
@@ -384,8 +498,18 @@ main :: () {
                 Simp.immediate_quad(x0, bar.y, x1, bar.y + bar_size.y, ifx it < hp then Vector4.{.85, .20, .25, 1} else .{.25, .12, .12, 1});
             }
 
-            // Time left of the speed boost, along the bottom of the strip
-            Simp.immediate_quad(board_origin.x, board_origin.y - cell_size * .2, board_origin.x + board_size * boost_timer / BOOST_TIME, board_origin.y, BOOST_COLOR);
+            if show_boss {
+                draw_text(tprint("VIPER  %/%  Eat gold", boss_hp, BOSS_HP), board_origin.x + cell_size * .5, board_origin.y - cell_size * .55, 0, .63, CORE_COLOR);
+            }
+            if show_buff {
+                label := "Speed";
+                color := BOOST_COLOR;
+                if buff == .SLOW_TIME    { label = "Slow Time";    color = Vector4.{.4, .8, 1, 1}; }
+                if buff == .NO_OBSTACLES { label = "No Obstacles"; color = Vector4.{.4, 1, .6, 1}; }
+                Simp.immediate_quad(board_origin.x, board_origin.y - cell_size * .15, board_origin.x + board_size * buff_timer / BUFF_TIME, board_origin.y, color);
+                label_x := ifx show_boss then board_end.x - cell_size * .5 else board_origin.x + board_size / 2;
+                draw_text(label, label_x, board_origin.y - cell_size * .55, ifx show_boss then 1.0 else .5, .65, color);
+            }
         }
 
         if state != .PLAYING {
@@ -454,8 +578,8 @@ game_logger :: (message: string, data: *void, info: Log_Info) {
 }
 
 // Moves the food to a random free cell, and replaces all obstacles. Expects that there is a free cell.
-place_food_and_obstacles :: () {
-    while true {
+place_food_and_obstacles :: (keep_food := false) {
+    while !keep_food {
         food_pos = .{xx (random_get() % GRID_WIDTH), xx (random_get() % GRID_WIDTH)};
 
         on_snake := false;
@@ -465,6 +589,7 @@ place_food_and_obstacles :: () {
 
     obstacle_count = 0;
     wanted := min(START_OBSTACLES + score / 2, MAX_OBSTACLES);
+    if boss_hp > 0 || buff == .NO_OBSTACLES  wanted = 0;
     for 1..wanted * 10 { // Limited tries, because the board can be nearly full.
         if obstacle_count == wanted  break;
         pos := Vector2.{xx (random_get() % GRID_WIDTH), xx (random_get() % GRID_WIDTH)};

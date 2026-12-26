@@ -9,3 +9,4 @@ snake
 *.dSYM
 highscore.txt
 logs.txt
+dist/

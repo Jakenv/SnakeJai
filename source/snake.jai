@@ -1,5 +1,5 @@
 #run {
-#if OS == .WINDOWS {
+#if OS == .WINDOWS && !DEBUG { // Debug builds need the console for their logs.
         WR :: #import "Windows_Resources";
         WR.disable_runtime_console();
     }
@@ -14,7 +14,22 @@ TICK_RATE     : float64 : 0.09;  // Seconds between moves at the start of a game
 TICK_SPEEDUP  : float64 : 0.001; // How much faster each food makes the snake.
 MIN_TICK_RATE : float64 : 0.05;
 
+MAX_HP            :: 3;
+INVULNERABLE_TIME :: 1.0; // Seconds without damage after a hit.
+
+BOOST_PICKUPS :: 4;   // Every this many foods...
+BOOST_TIME    :: 4.0; // ...the snake is faster for this many seconds.
+BOOST_FACTOR  :: 0.6; // Length of a move while boosted, compared to normal.
+
+START_OBSTACLES :: 3; // One more is added for every 2 points.
+MAX_OBSTACLES   :: 15;
+
+SHAKE_DECAY    :: 2.0; // How fast shaking stops. A full shake of 1 lasts 1/SHAKE_DECAY seconds.
+SHAKE_DISTANCE :: 0.8; // In cells.
+SHAKE_ANGLE    :: 0.06; // In radians.
+
 HIGH_SCORE_FILE :: "highscore.txt"; // Stored next to the executable.
+LOG_FILE        :: "logs.txt";      // Same. Only used by optimized builds, and overwritten on every start.
 
 TEXT_SIZE      :: 0.85; // Font heights, in cells.
 TITLE_SIZE     :: 2.0;
@@ -22,6 +37,8 @@ TEXT_COLOR     :: Vector4.{1, 1, 1, 1};
 DIM_TEXT_COLOR :: Vector4.{.65, .6, .6, 1};
 SELECTED_COLOR :: Vector4.{1, .8, .2, 1};
 SNAKE_COLOR    :: Vector4.{.50, .50, .50, 1};
+BOOST_COLOR    :: Vector4.{.95, .75, .30, 1};
+HURT_COLOR     :: Vector4.{1, .25, .30, 1};
 FOOD_COLOR     :: Vector4.{.1, .90, .90, 1};
 
 Game_State :: enum { MENU; PLAYING; PAUSED; GAME_OVER; WON; }
@@ -39,6 +56,8 @@ my_window: Window_Type;
 cell_size:    float; // Board layout in pixels.
 board_size:   float;
 board_origin: Vector2;
+view_center: Vector2; // How the board is currently shown, including shaking. See to_screen().
+view_axis:   Vector2;
 
 state: Game_State;
 menu_selected: int;
@@ -54,6 +73,16 @@ food_pos: Vector2;
 tick_timer: float64;        // Time left until the next move.
 tick_duration: float64;     // Total length of the current move.
 
+hp: int;
+invulnerable_timer: float;
+boost_timer: float;
+obstacles: [MAX_OBSTACLES] Vector2;
+obstacle_count: int;
+
+shake: float; // From 0 to 1.
+
+log_file: File;
+
 main :: () {
     #if OS == .WINDOWS {
         Windows :: #import "Windows";
@@ -63,6 +92,16 @@ main :: () {
 
     set_working_directory(path_strip_filename(get_path_of_running_executable()));
     random_seed(current_time_consensus().low);
+
+    // Debug builds log to the terminal, optimized builds to a file. DEBUG comes from first.jai.
+    // If the file can't be opened, we keep the default logger, which uses the terminal.
+    #if DEBUG {
+        context.logger = game_logger;
+    } else {
+        file, opened := file_open(LOG_FILE, for_writing = true);
+        if opened { log_file = file; context.logger = game_logger; }
+    }
+    log("start: % build", ifx DEBUG then "debug" else "optimized");
 
     my_window = create_window(GRID_WIDTH * START_CELL_SIZE, (GRID_WIDTH + SCORE_ROWS) * START_CELL_SIZE, "Snake");
     Simp.set_render_target(my_window, .LEFT_HANDED);
@@ -88,8 +127,10 @@ main :: () {
         text, success := read_entire_file(HIGH_SCORE_FILE);
         if success  high_score = string_to_int(text);
     }
+    log("high score: loaded %", high_score);
 
     quit := false;
+    logged_state := state;
     last_time := seconds_since_init();
     next_frame_time := last_time;
 
@@ -115,17 +156,21 @@ main :: () {
         for Input.events_this_frame {
             if it.type == .QUIT  quit = true;
             if it.type != .KEYBOARD || !it.key_pressed || it.repeat  continue;
+            log("input: %", it.key_code);
 
             if state == .PLAYING {
+                wanted: Vector2;
                 if it.key_code == {
-                    // Compare with the last move made, so quick presses can't reverse the snake into itself.
-                    case .ARROW_UP;    if move_direction != .{0, 1}   next_direction = .{0, -1};
-                    case .ARROW_DOWN;  if move_direction != .{0, -1}  next_direction = .{0, 1};
-                    case .ARROW_LEFT;  if move_direction != .{1, 0}   next_direction = .{-1, 0};
-                    case .ARROW_RIGHT; if move_direction != .{-1, 0}  next_direction = .{1, 0};
+                    case .ARROW_UP;    wanted = .{0, -1};
+                    case .ARROW_DOWN;  wanted = .{0, 1};
+                    case .ARROW_LEFT;  wanted = .{-1, 0};
+                    case .ARROW_RIGHT; wanted = .{1, 0};
                     case .ESCAPE; #through;
                     case .F1;          state = .PAUSED; menu_selected = 0;
                 }
+
+                // Compare with the last move made, so quick presses can't reverse the snake into itself.
+                if wanted != .{0, 0} && wanted != -move_direction  next_direction = wanted;
                 continue;
             }
 
@@ -145,6 +190,10 @@ main :: () {
                         case; // Start, Restart and Play Again.
                             state = .PLAYING;
                             score = 0;
+                            hp = MAX_HP;
+                            invulnerable_timer = 0;
+                            boost_timer = 0;
+                            shake = 0;
                             move_direction = .{0, 1};
                             next_direction = move_direction;
                             tick_duration  = TICK_RATE;
@@ -155,19 +204,28 @@ main :: () {
                             snake[1] = snake[0] - move_direction;
                             snake[2] = snake[1] - move_direction;
                             previous_tail_pos = snake[2] - move_direction;
-                            place_food();
+                            place_food_and_obstacles();
                     }
             }
         }
 
         // Update: moves happen at a fixed rate that doesn't depend on the frame rate. Drawing fills in the motion between them.
         now := seconds_since_init();
-        if state == .PLAYING  tick_timer -= min(now - last_time, 0.1); // Limited, so a long stall doesn't cause a burst of moves.
+        dt  := min(now - last_time, 0.1); // Limited, so a long stall doesn't cause a burst of moves.
         last_time = now;
+
+        if state != .PAUSED  shake = max(shake - cast(float) dt * SHAKE_DECAY, 0);
+        if state == .PLAYING {
+            tick_timer        -= dt;
+            invulnerable_timer = max(invulnerable_timer - cast(float) dt, 0);
+            if boost_timer > 0 && boost_timer <= dt  log("boost: ended");
+            boost_timer        = max(boost_timer - cast(float) dt, 0);
+        }
 
         while state == .PLAYING && tick_timer <= 0 {
             // Leftover time carries over to the next move, so the average speed is exact.
             tick_duration = max(TICK_RATE - score * TICK_SPEEDUP, MIN_TICK_RATE);
+            if boost_timer > 0  tick_duration *= BOOST_FACTOR;
             tick_timer   += tick_duration;
 
             // Move every segment to where the one in front of it was, then move the head, wrapping around the edges.
@@ -176,50 +234,117 @@ main :: () {
 
             move_direction = next_direction;
             snake[0] += move_direction;
+            unwrapped := snake[0];
             if snake[0].x < 0            snake[0].x += GRID_WIDTH;
             if snake[0].x >= GRID_WIDTH  snake[0].x -= GRID_WIDTH;
             if snake[0].y < 0            snake[0].y += GRID_WIDTH;
             if snake[0].y >= GRID_WIDTH  snake[0].y -= GRID_WIDTH;
 
-            for 1..snake_count-1  if snake[it] == snake[0] { state = .GAME_OVER; menu_selected = 0; }
+            log("move: to %, %", snake[0].x, snake[0].y);
+
+            if snake[0] != unwrapped { // Crossed an edge.
+                shake = max(shake, .5);
+                log("move: crossed an edge");
+            }
+
+            // Hitting something costs HP, but the snake goes through it. Obstacles break.
+            // While boosted, smashing an obstacle gives HP back instead.
+            hit := false;
+            for 1..snake_count-1  if snake[it] == snake[0]  hit = true;
+            for i: 0..obstacle_count-1 {
+                if obstacles[i] != snake[0]  continue;
+                obstacle_count -= 1;
+                obstacles[i] = obstacles[obstacle_count];
+                if boost_timer > 0 {
+                    hp = min(hp + 1, MAX_HP);
+                    log("hp: %/%, smashed an obstacle while boosted", hp, MAX_HP);
+                    shake = max(shake, .7);
+                } else {
+                    hit = true;
+                }
+                break;
+            }
+
+            if hit && invulnerable_timer > 0  log("hp: %/%, hit ignored while invulnerable", hp, MAX_HP);
+            if hit && invulnerable_timer <= 0 {
+                hp -= 1;
+                log("hp: %/%, hit something", hp, MAX_HP);
+                invulnerable_timer = INVULNERABLE_TIME;
+                shake = 1;
+                if hp == 0 { state = .GAME_OVER; menu_selected = 0; }
+            }
 
             if state == .PLAYING && snake[0] == food_pos {
                 snake[snake_count] = previous_tail_pos;
                 snake_count += 1;
                 score += 1;
+                shake = max(shake, .4);
+                log("pickup: food at %, %, score %, length %", food_pos.x, food_pos.y, score, snake_count);
+
+                if score % BOOST_PICKUPS == 0 {
+                    boost_timer = BOOST_TIME;
+                    log("boost: started for % seconds", BOOST_TIME);
+                    shake = max(shake, .7);
+                }
 
                 if score > high_score {
                     high_score = score;
                     success := write_entire_file(HIGH_SCORE_FILE, tprint("%", high_score));
-                    if !success  log_error("Unable to save the high score.\n");
+                    if success  log("high score: saved %", high_score);
+                    else        log_error("Unable to save the high score.");
                 }
 
                 if snake_count == MAX_SNAKE_LENGTH { state = .WON; menu_selected = 0; }
-                else                               place_food();
+                else                               place_food_and_obstacles();
             }
+        }
+
+        if state != logged_state {
+            log("state: % -> %", logged_state, state);
+            logged_state = state;
         }
 
         // Draw
         board_end := board_origin + Vector2.{board_size, board_size};
 
-        // Darker margins, so the board edges are visible when the window isn't square.
+        // Shaking gets weaker quickly, and uses sines so it looks the same at any frame rate.
+        {
+            strength := shake * shake;
+            t := cast(float) (now - floor(now / 1000) * 1000);
+
+            angle := SHAKE_ANGLE * strength * sin(t * 71);
+
+            view_center = board_origin + Vector2.{board_size, board_size} * .5;
+            view_center += Vector2.{sin(t * 83), sin(t * 97 + 2)} * (strength * SHAKE_DISTANCE * cell_size);
+
+            view_axis = Vector2.{cos(angle), sin(angle)} * cell_size;
+        }
+
+        // Darker margins, so the board edges are visible when the window isn't square. The board glows red after a hit.
         Simp.clear_render_target(.08, .04, .04, 1);
         Simp.set_shader_for_color();
-        Simp.immediate_quad(board_origin.x, board_origin.y, board_end.x, board_end.y, .{.15, .08, .08, 1});
+        hurt := invulnerable_timer / INVULNERABLE_TIME;
+        Simp.immediate_quad(to_screen(.{0, 0}), to_screen(.{GRID_WIDTH, 0}), to_screen(.{GRID_WIDTH, GRID_WIDTH}), to_screen(.{0, GRID_WIDTH}), .{.15 + .3 * hurt, .08, .08, 1});
 
         if state != .MENU {
-            // While crossing an edge, sprites stick out of the board. Hide that part.
-            Simp.set_scissor(board_origin, board_end);
-
             // How far we are into the current move, from 0 to 1.
             progress := cast(float) clamp(1 - tick_timer / tick_duration, 0, 1);
             if state == .WON  progress = 1;
 
+            snake_color := SNAKE_COLOR;
+            if boost_timer > 0         snake_color = BOOST_COLOR;
+            if invulnerable_timer > 0  snake_color = HURT_COLOR;
+
+            for 0..obstacle_count-1 {
+                draw_sprite(null, obstacles[it], .{1, 0}, color = .{.45, .20, .15, 1});
+                draw_sprite(null, obstacles[it], .{1, 0}, .3, .7, .{.75, .40, .20, 1});
+            }
+
             // The head slides out of snake[1] into snake[0], and the tail slides into its last cell.
             // Everything in between stays still, so the snake also looks right in corners.
             last := snake_count - 1;
-            for 2..last-1  draw_sprite(*body_texture, snake[it], .{1, 0});
-            draw_sprite(*body_texture, snake[1], move_direction, 0, progress); // The part the head has already left.
+            for 2..last-1  draw_sprite(*body_texture, snake[it], .{1, 0}, color = snake_color);
+            draw_sprite(*body_texture, snake[1], move_direction, 0, progress, snake_color); // The part the head has already left.
 
             // The tail stays where it is when the snake has just grown.
             tail_moved := previous_tail_pos != snake[last];
@@ -230,22 +355,38 @@ main :: () {
             if tail_direction.y < -1  tail_direction.y += GRID_WIDTH;
 
             if tail_moved {
-                draw_sprite(*body_texture, snake[last], tail_direction, progress, 1); // The part the tail hasn't reached yet.
-                draw_sprite(*tail_texture, snake[last], tail_direction, progress - 1, progress);
+                draw_sprite(*body_texture, snake[last], tail_direction, progress, 1, snake_color); // The part the tail hasn't reached yet.
+                draw_sprite(*tail_texture, snake[last], tail_direction, progress - 1, progress, snake_color);
             } else {
-                draw_sprite(*tail_texture, snake[last], tail_direction);
+                draw_sprite(*tail_texture, snake[last], tail_direction, color = snake_color);
             }
 
-            draw_sprite(*head_texture, snake[0], move_direction, progress - 1, progress);
+            draw_sprite(*head_texture, snake[0], move_direction, progress - 1, progress, snake_color);
             if state != .WON  draw_sprite(*food_texture, food_pos, .{1, 0}, color = FOOD_COLOR);
-
-            Simp.clear_scissor();
         }
 
         // Score strip
         strip_y := board_origin.y - cell_size * SCORE_ROWS / 2;
         draw_text(tprint("Score: %", score),     board_origin.x + cell_size / 2, strip_y, 0, TEXT_SIZE, TEXT_COLOR);
         draw_text(tprint("Best: %", high_score), board_end.x - cell_size / 2,    strip_y, 1, TEXT_SIZE, DIM_TEXT_COLOR);
+
+        if state != .MENU {
+            // HP bar, in the middle of the strip
+            bar_size := Vector2.{cell_size * 4, cell_size * .6};
+            bar      := Vector2.{(board_origin.x + board_end.x - bar_size.x) / 2, strip_y - bar_size.y / 2};
+            gap      := max(cell_size * .1, 1);
+            draw_text("HP", bar.x - cell_size * .4, strip_y, 1, TEXT_SIZE, TEXT_COLOR);
+
+            Simp.set_shader_for_color();
+            for 0..MAX_HP-1 {
+                x0 := bar.x + bar_size.x * it / MAX_HP;
+                x1 := bar.x + bar_size.x * (it + 1) / MAX_HP - gap;
+                Simp.immediate_quad(x0, bar.y, x1, bar.y + bar_size.y, ifx it < hp then Vector4.{.85, .20, .25, 1} else .{.25, .12, .12, 1});
+            }
+
+            // Time left of the speed boost, along the bottom of the strip
+            Simp.immediate_quad(board_origin.x, board_origin.y - cell_size * .2, board_origin.x + board_size * boost_timer / BOOST_TIME, board_origin.y, BOOST_COLOR);
+        }
 
         if state != .PLAYING {
             // Dim the board, so the text is readable on top of the snake.
@@ -295,38 +436,89 @@ main :: () {
         while next_frame_time - seconds_since_init() > SPIN_TIME  sleep_milliseconds(1);
         while seconds_since_init() < next_frame_time {}
     }
+
+    log("quit: score %, high score %", score, high_score);
 }
 
-// Moves the food to a random free cell. Expects that there is one.
-place_food :: () {
+// Adds the time to each message. This also receives messages from modules, like Simp.
+game_logger :: (message: string, data: *void, info: Log_Info) {
+    kind := ifx info.common_flags & .ERROR then "ERROR " else "";
+    line := tprint("[%] %%", formatFloat(seconds_since_init(), width = 9, trailing_width = 3, zero_removal = .NO), kind, trim_right(message));
+
+    #if DEBUG {
+        print("%\n", line, to_standard_error = kind != "");
+    } else {
+        file_write(*log_file, tprint("%\n", line));
+        #if OS != .WINDOWS  file_flush(log_file); // So nothing is lost in a crash. On Windows, file_write isn't buffered.
+    }
+}
+
+// Moves the food to a random free cell, and replaces all obstacles. Expects that there is a free cell.
+place_food_and_obstacles :: () {
     while true {
         food_pos = .{xx (random_get() % GRID_WIDTH), xx (random_get() % GRID_WIDTH)};
 
         on_snake := false;
         for 0..snake_count-1  if snake[it] == food_pos  on_snake = true;
-        if !on_snake  return;
+        if !on_snake  break;
     }
+
+    obstacle_count = 0;
+    wanted := min(START_OBSTACLES + score / 2, MAX_OBSTACLES);
+    for 1..wanted * 10 { // Limited tries, because the board can be nearly full.
+        if obstacle_count == wanted  break;
+        pos := Vector2.{xx (random_get() % GRID_WIDTH), xx (random_get() % GRID_WIDTH)};
+
+        // Keep some distance from the head, also across the edges, so there's time to react.
+        dx := abs(pos.x - snake[0].x);
+        dy := abs(pos.y - snake[0].y);
+        taken := pos == food_pos || min(dx, GRID_WIDTH - dx) + min(dy, GRID_WIDTH - dy) < 6;
+        for i: 0..snake_count-1     if snake[i] == pos      taken = true;
+        for i: 0..obstacle_count-1  if obstacles[i] == pos  taken = true;
+        if taken  continue;
+
+        obstacles[obstacle_count] = pos;
+        obstacle_count += 1;
+    }
+
+    log("spawn: food at %, %, % obstacles", food_pos.x, food_pos.y, obstacle_count);
+}
+
+// Converts a position on the board, in cells, to pixels.
+to_screen :: (position: Vector2) -> Vector2 {
+    p := position - Vector2.{GRID_WIDTH, GRID_WIDTH} * .5;
+    return view_center + Vector2.{p.x * view_axis.x - p.y * view_axis.y, p.x * view_axis.y + p.y * view_axis.x};
 }
 
 // Draws a sprite in a cell, rotated to face direction. It covers the cell between from and to, measured along direction:
-// 0 to 1 is the whole cell, and -0.5 to 0.5 is a sprite that is halfway into the cell.
+// 0 to 1 is the whole cell, and -0.5 to 0.5 is a sprite that is halfway into the cell. Without a texture it's a plain color.
 draw_sprite :: (texture: *Simp.Texture, cell: Vector2, direction: Vector2, from := 0.0, to := 1.0, color := SNAKE_COLOR) {
-    center := board_origin + (cell + Vector2.{.5, .5}) * cell_size;
-    back   := center + direction * ((from - .5) * cell_size);
-    front  := center + direction * ((to   - .5) * cell_size);
-    side   := Vector2.{-direction.y, direction.x} * (cell_size / 2);
+    if texture  Simp.set_shader_for_images(texture);
+    else        Simp.set_shader_for_color();
 
     // Facing left is a 180 degree rotation, which would turn the head upside down, so mirror the texture.
     top, bottom := 0.0, 1.0;
     if direction.x < 0  top, bottom = 1.0, 0.0;
 
-    Simp.set_shader_for_images(texture);
-    Simp.immediate_quad(back - side, front - side, front + side, back + side, color, .{0, top}, .{1, top}, .{1, bottom}, .{0, bottom});
+    // A sprite entering through an edge is cut in two: the second part is still on the opposite side of the board.
+    previous := cell - direction;
+    is_cut   := from < 0 && (previous.x < 0 || previous.y < 0 || previous.x >= GRID_WIDTH || previous.y >= GRID_WIDTH);
 
-    // A sprite entering through an edge is still partly on the opposite side. Anywhere else, this copy is outside the board and hidden.
-    if from < 0 {
-        wrap := direction * board_size;
-        Simp.immediate_quad(back - side + wrap, front - side + wrap, front + side + wrap, back + side + wrap, color, .{0, top}, .{1, top}, .{1, bottom}, .{0, bottom});
+    for 0..ifx is_cut then 1 else 0 {
+        center := cell + Vector2.{.5, .5};
+        start, end := from, to;
+        u0, u1 := 0.0, 1.0; // The part of the texture that's used, measured along direction.
+        if is_cut {
+            split := -from / (to - from);
+            if it == 0 { start = 0; u0 = split; }
+            else       { start = from + 1; end = 1; u1 = split; center = previous + direction * GRID_WIDTH + Vector2.{.5, .5}; }
+        }
+
+        back  := center + direction * (start - .5);
+        front := center + direction * (end   - .5);
+        side  := Vector2.{-direction.y, direction.x} * .5;
+        Simp.immediate_quad(to_screen(back - side), to_screen(front - side), to_screen(front + side), to_screen(back + side), color,
+                            .{u0, top}, .{u1, top}, .{u1, bottom}, .{u0, bottom});
     }
 }
 

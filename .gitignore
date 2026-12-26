@@ -8,3 +8,4 @@ tmp/
 snake
 *.dSYM
 highscore.txt
+logs.txt

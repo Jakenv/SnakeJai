@@ -13,7 +13,10 @@ OUTPUT_EXECUTABLE_NAME := "snake";
     if target_x64  cpu_target = .X64;
     if target_arm  cpu_target = .ARM64;
 
-    log("Compiling for % %", os_target, cpu_target);
+    // Works as "jai first.jai -optimized", which the compiler applies to our own options, or "jai first.jai - -optimized".
+    optimized := array_find(args, "-optimized") || get_build_options().array_bounds_check == .OFF;
+
+    log("Compiling for % % (%)", os_target, cpu_target, ifx optimized then "optimized" else "debug");
 
     android_main_directory: string;
     build_output_directory := "";
@@ -24,6 +27,9 @@ OUTPUT_EXECUTABLE_NAME := "snake";
     options.cpu_target = cpu_target;
     options.os_target  = os_target;
     options.output_executable_name = OUTPUT_EXECUTABLE_NAME;
+    set_optimization(*options, ifx optimized then Optimization_Type.VERY_OPTIMIZED else .DEBUG);
+    if optimized  options.backend = .LLVM; // The x64 backend doesn't optimize.
+    options.stack_trace = !optimized;
     if cpu_target == .ARM64 {
         options.backend = .LLVM;
         options.llvm_options.target_system_features = "+lse";
@@ -34,6 +40,7 @@ OUTPUT_EXECUTABLE_NAME := "snake";
     set_build_options(options, w);
 
     compiler_begin_intercept(w);
+    add_build_string(ifx optimized then "DEBUG :: false;" else "DEBUG :: true;", w); // Used by the game to choose where logs go.
     add_build_file("source/snake.jai", w);
 
     while true {
